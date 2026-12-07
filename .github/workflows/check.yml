@@ -1,0 +1,15 @@
+name: Installer checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deterministic build and regression tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Shell syntax and static analysis
+        run: |
+          sh -n install.sh
+          shellcheck --severity=warning install.sh
