@@ -1,0 +1,15 @@
+# Private router data never belongs in this repository.
+__pycache__/
+*.pyc
+*.ipk
+*.apk
+*.gz
+*.zip
+*.log
+.env*
+backups/
+private/
+work/
+*.pem
+*.key
+*_history*

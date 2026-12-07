@@ -1,0 +1,357 @@
+#!/bin/sh
+# MIT License; see LICENSE. Generated distribution: ../install.sh
+# Deliberately POSIX sh / BusyBox compatible. No network/service activation.
+set -eu
+export LC_ALL=C
+umask 077
+VERSION=0.1.0
+BASE=/root/gl-openclash-backups
+LOCK=/tmp/gl-openclash-installer.lock
+WORK=
+JOURNAL=
+LOCKED=0
+ATTEMPTED=0
+SUCCESS=0
+CORE_URL='@@CORE_URL@@'
+CORE_SHA='@@CORE_SHA@@'
+CORE_BINARY_SHA='@@CORE_BINARY_SHA@@'
+
+say() { printf '%s\n' "$*"; }
+die() { say "错误：$*" >&2; exit 1; }
+
+manifest() {
+    cat <<'PACKAGES'
+@@PACKAGES@@
+PACKAGES
+}
+package_paths() {
+    cat <<'PATHS'
+@@PATHS@@
+PATHS
+}
+expected_feeds() {
+    cat <<'FEEDS'
+src/gz glinet_core https://fw.gl-inet.com/releases/v21.02-SNAPSHOT/mt7987a/kmod-5.4.281/aarch64_cortex-a53/kmod
+src/gz glinet_gli_pub https://fw.gl-inet.com/releases/v21.02-SNAPSHOT/mt7987a/packages/aarch64_cortex-a53/glinet
+src/gz glinet_gli_packages https://fw.gl-inet.com/releases/v21.02-SNAPSHOT/mt7987a/packages/aarch64_cortex-a53/packages
+FEEDS
+}
+installed_version() {
+    opkg list-installed "$1" | awk -v p="$1" '$1 == p {print $3}'
+}
+check_device() {
+    [ "$(id -u)" = 0 ] || die '请在路由器 SSH 中以 root 身份执行。'
+    for cmd in opkg ubus jsonfilter uci curl sha256sum tar gzip cmp awk sed grep find sort timeout ip iptables-save ip6tables-save readlink; do
+        command -v "$cmd" >/dev/null 2>&1 || die "缺少原厂基础命令 $cmd；停止，不自动替换系统组件。"
+    done
+    [ "$(ubus call system board | jsonfilter -e '@.board_name')" = glinet,gl-mt3600be ] || die '仅支持 GL-MT3600BE。'
+    [ "$(uname -r)" = 5.4.281 ] || die 'Linux 内核版本不匹配。'
+    [ "$(uname -m)" = aarch64 ] || die '需要 ARM64。'
+    [ "$(cat /etc/glversion)" = 4.9.2 ] || die '仅验证过原厂 4.9.2 固件。'
+    grep -qx "DISTRIB_TARGET='mediatek/mt7987'" /etc/openwrt_release || die 'target 不匹配。'
+    grep -qx "DISTRIB_ARCH='aarch64_cortex-a53'" /etc/openwrt_release || die '软件包架构不匹配。'
+    expected_feeds > "$WORK/feeds.expected"
+    # Accept the observed .cn regional endpoint as well; compare paths exactly.
+    # Package downloads remain pinned to manifest URLs, never rewritten in router settings.
+    sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d; s@https://fw\.gl-inet\.cn/@https://fw.gl-inet.com/@g' /etc/opkg/distfeeds.conf > "$WORK/feeds.actual"
+    cmp -s "$WORK/feeds.expected" "$WORK/feeds.actual" || die '原厂软件源与验证组合不同。'
+    for f in /etc/opkg/*.conf; do
+        [ "$f" = /etc/opkg/distfeeds.conf ] && continue
+        if grep -Eq '^[[:space:]]*src(/gz)?[[:space:]]' "$f"; then die "发现额外软件源 $f"; fi
+    done
+    say '设备、固件、CPU 和原厂软件源匹配。'
+}
+check_fresh() {
+    [ -z "$(installed_version luci-app-openclash)" ] || die '已安装 OpenClash；本工具不覆盖、不升级。'
+    for p in /etc/openclash /etc/config/openclash /etc/init.d/openclash /usr/share/openclash /www/luci-static/resources/openclash /etc/uci-defaults/luci-openclash /etc/nginx/conf.d/openclash.conf /etc/nginx/conf.d/openclash.locations; do
+        [ ! -e "$p" ] && [ ! -L "$p" ] || die "发现已有文件 $p；停止以保护现有环境。"
+    done
+    [ -z "$(find /etc/rc.d -name '*openclash')" ] || die '已有 OpenClash 启动项。'
+    ! pidof clash clash_meta mihomo >/dev/null 2>&1 || die '已有代理内核运行。'
+    [ -z "$(uci changes)" ] || die '存在尚未提交的 UCI 设置，请先处理。'
+    [ "$(df -Pk /overlay | awk 'END {print $4}')" -ge 204800 ] || die 'overlay 可用空间不足 200 MiB。'
+    [ "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 45000 ] || die '可用内存不足 45000 KiB。'
+}
+check_hash() {
+    [ "$(sha256sum "$1" | awk '{print $1}')" = "$2" ] || die "校验失败：$(basename "$1")"
+}
+download() {
+    # No HTTP downgrade, mirror, proxy subscription, or insecure certificate option.
+    curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 240 --retry 2 -o "$2.part" "$1" || die '下载失败，未跳过校验；可稍后重新运行。'
+    check_hash "$2.part" "$3"
+    mv "$2.part" "$2"
+}
+network_snapshot() {
+    iptables-save | sed '/^#/d; s/\[[0-9]*:[0-9]*\]/[]/g' > "$1.ipv4"
+    ip6tables-save | sed '/^#/d; s/\[[0-9]*:[0-9]*\]/[]/g' > "$1.ipv6"
+    { ip -4 rule show; ip -4 route show table all; ip -6 rule show; ip -6 route show table all; } | sed 's/expires [0-9]*sec/expires DYNAMIC/g' > "$1.routes"
+}
+network_unchanged() {
+    network_snapshot "$JOURNAL/after"
+    for item in ipv4 ipv6 routes; do
+        cmp -s "$JOURNAL/before.$item" "$JOURNAL/after.$item" || return 1
+    done
+}
+originals_unchanged() {
+    sha256sum -c "$JOURNAL/original-files.sha256" > "$JOURNAL/file-check.log" 2>&1 || return 1
+    opkg list-installed > "$JOURNAL/packages.after"
+    while IFS= read -r line; do
+        grep -Fqx "$line" "$JOURNAL/packages.after" || return 1
+    done < "$JOURNAL/packages.before"
+}
+backup() {
+    say '备份配置与软件包数据库到路由器持久存储……'
+    tar -czf "$JOURNAL/settings.tar.gz" /etc /usr/lib/opkg /lib/functions.sh /lib/upgrade/keep.d > "$JOURNAL/backup.log" 2>&1 || die '备份失败。'
+    gzip -t "$JOURNAL/settings.tar.gz" || die '备份压缩校验失败。'
+    tar -tzf "$JOURNAL/settings.tar.gz" > "$JOURNAL/backup-files.txt"
+    for p in etc/config/network etc/config/wireless etc/config/dhcp etc/config/firewall usr/lib/opkg/status; do
+        grep -qx "$p" "$JOURNAL/backup-files.txt" || die "备份缺少 $p"
+    done
+    sha256sum "$JOURNAL/settings.tar.gz" > "$JOURNAL/backup.sha256"
+    opkg list-installed > "$JOURNAL/packages.before"
+    # Bash legitimately registers /bin/bash in /etc/shells. Preserve that file in the backup.
+    find /etc /www /usr/lib/lua/luci /usr/share/gl-ngx -type f ! -path /etc/shells -exec sha256sum '{}' ';' > "$JOURNAL/original-files.sha256"
+    network_snapshot "$JOURNAL/before"
+    say "备份：$JOURNAL/settings.tar.gz（含私密设置，请下载到电脑保管，勿上传 GitHub）"
+}
+prepare_packages() {
+    manifest > "$WORK/manifest"
+    package_paths > "$WORK/paths"
+    : > "$WORK/needed"
+    while IFS='|' read -r name version digest url; do
+        have=$(installed_version "$name")
+        if [ -n "$have" ]; then
+            [ "$have" = "$version" ] || die "依赖 $name 已安装版本 $have，与固定版本 $version 不同。"
+            continue
+        fi
+        say "下载并验证 $name $version"
+        download "$url" "$WORK/$name.ipk" "$digest"
+        printf '%s\n' "$name" >> "$WORK/needed"
+        awk -F '|' -v p="$name" '$1==p {print $2}' "$WORK/paths" > "$WORK/one-paths"
+        while IFS= read -r path; do
+            [ ! -e "$path" ] && [ ! -L "$path" ] || die "软件包文件将覆盖已有路径：$path"
+        done < "$WORK/one-paths"
+    done < "$WORK/manifest"
+    sort "$WORK/needed" > "$WORK/needed.sorted"
+    set --
+    while IFS= read -r name; do set -- "$@" "$WORK/$name.ipk"; done < "$WORK/needed"
+    opkg --noaction install "$@" > "$JOURNAL/plan.log" 2>&1 || die "软件包模拟安装失败，见 $JOURNAL/plan.log"
+    validate_plan "$JOURNAL/plan.log" "$WORK/needed.sorted" || die '安装计划出现升级、替换或未经允许的依赖。'
+}
+validate_plan() {
+    ! grep -Eiq 'Upgrading|Downgrading|Removing|Collected errors|Cannot satisfy|conflict|reinstall' "$1" || return 1
+    awk '/^Installing / {print $2}' "$1" | sort > "$WORK/planned"
+    cmp -s "$WORK/planned" "$2"
+}
+quarantine() {
+    if [ -f /etc/uci-defaults/luci-openclash ]; then
+        mkdir -p /usr/share/openclash/gl-safe-disabled
+        mv /etc/uci-defaults/luci-openclash /usr/share/openclash/gl-safe-disabled/luci-openclash.original
+    fi
+}
+inactive() {
+    ! pidof clash clash_meta mihomo >/dev/null 2>&1 || return 1
+    [ "$(uci -q get openclash.config.enable || true)" != 1 ] || return 1
+    [ -z "$(find /etc/rc.d -name '*openclash')" ] || return 1
+}
+clear_luci_cache() {
+    # Rebuild only the disposable menu index, without restarting LuCI/nginx/rpcd.
+    rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
+}
+rollback_inactive() {
+    inactive || { say '已启用或运行过代理的环境不能用此离线回退；保留备份，停止自动处理。'; return 1; }
+    quarantine || return 1
+    # Only this install transaction may own these paths (fresh-install guard + local journal).
+    for hook in preinst postinst prerm postrm prerm-pkg postinst-pkg; do
+        file=/usr/lib/opkg/info/luci-app-openclash.$hook
+        if [ -f "$file" ]; then
+            cp "$file" "$JOURNAL/hook-$hook" || return 1
+            printf '#!/bin/sh\nexit 0\n' > "$file" || return 1
+        fi
+    done
+    if [ -n "$(installed_version luci-app-openclash)" ]; then
+        opkg flag ok luci-app-openclash || return 1
+        IPKG_NO_SCRIPT=1 opkg remove luci-app-openclash > "$JOURNAL/rollback.log" 2>&1 || return 1
+    fi
+    package_paths | awk -F '|' '$1=="luci-app-openclash" {print $2}' > "$WORK/remove-paths"
+    while IFS= read -r path; do rm -f "$path" || return 1; done < "$WORK/remove-paths"
+    rm -f /etc/openclash/core/clash_meta /etc/openclash/core/.gl-safe-core.part /usr/share/openclash/gl-safe-disabled/luci-openclash.original || return 1
+    # Remove only empty package directories; never recursively delete user configuration.
+    for dir in /etc/openclash /usr/share/openclash /www/luci-static/resources/openclash; do
+        [ ! -d "$dir" ] || find "$dir" -depth -type d -exec rmdir '{}' ';' 2>/dev/null || true
+    done
+    printf 'rolled-back\n' > "$JOURNAL/state" || return 1
+    clear_luci_cache || return 1
+    say '已撤回本次 OpenClash 与内核文件。共享依赖及备份保留；未调用服务停止/重启脚本。'
+}
+cleanup() {
+    result=$?
+    trap - EXIT INT TERM HUP
+    if [ "$result" != 0 ] && [ "$ATTEMPTED" = 1 ] && [ "$SUCCESS" = 0 ]; then
+        say '安装未完成，尝试仅撤回本次未启用的 OpenClash……'
+        if ! rollback_inactive; then say "自动回退未完成，请保留日志：$JOURNAL"; fi
+    fi
+    if [ -n "$WORK" ]; then
+        case "$WORK" in /tmp/gl-openclash-check.*|/root/gl-openclash-backups/run-*/stage)
+            rm -rf "$WORK" ;;
+        esac
+    fi
+    if [ "$LOCKED" = 1 ]; then rmdir "$LOCK" 2>/dev/null || true; fi
+    [ -z "$JOURNAL" ] || say "本次记录：$JOURNAL"
+    exit "$result"
+}
+install_all() {
+    check_fresh
+    [ ! -L "$BASE" ] || die '备份目录不能是符号链接。'
+    mkdir -p "$BASE"; chmod 700 "$BASE"
+    JOURNAL=$(mktemp -d "$BASE/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+    printf '%s\n' "$VERSION" > "$JOURNAL/installer-version"
+    printf 'preparing\n' > "$JOURNAL/state"
+    rmdir "$WORK" 2>/dev/null || rm -rf "$WORK"
+    WORK=$JOURNAL/stage; mkdir "$WORK"
+    backup
+    prepare_packages
+    # Download everything before installing anything; decompress directly on flash, not tmpfs.
+    download "$CORE_URL" "$WORK/mihomo.gz" "$CORE_SHA"
+    gzip -t "$WORK/mihomo.gz" || die '内核压缩数据损坏。'
+    set --
+    while IFS= read -r name; do
+        [ "$name" = luci-app-openclash ] || set -- "$@" "$WORK/$name.ipk"
+    done < "$WORK/needed"
+    if [ "$#" -gt 0 ]; then
+        say '安装固定版本的原厂依赖（不升级已有软件包）……'
+        opkg install "$@" > "$JOURNAL/dependencies.log" 2>&1 || die '依赖安装失败；已安装的共享依赖保留，见日志。'
+    fi
+    originals_unchanged || die '依赖安装后检测到意外变化；停止。'
+    network_unchanged || die '网络状态在安装期间发生变化；停止，不覆盖当前网络。'
+    sha256sum /etc/shells >> "$JOURNAL/original-files.sha256"
+    ruby -e 'require "yaml"; abort unless YAML.load("answer: 42")["answer"] == 42'
+    say '安装 OpenClash，跳过自动初始化并保持停用……'
+    ATTEMPTED=1
+    printf 'installing\n' > "$JOURNAL/state"
+    rc=0
+    IPKG_NO_SCRIPT=1 opkg install "$WORK/luci-app-openclash.ipk" > "$JOURNAL/openclash.log" 2>&1 || rc=$?
+    quarantine
+    [ "$rc" = 0 ] || die 'OpenClash 安装失败。'
+    mkdir -p /etc/openclash/core /etc/openclash/config /etc/openclash/proxy_provider /etc/openclash/rule_provider /etc/openclash/history
+    secret=$(ruby -e 'print File.binread("/dev/urandom", 24).unpack1("H*")')
+    auth=$(ruby -e 'print File.binread("/dev/urandom", 24).unpack1("H*")')
+    [ "${#secret}" = 48 ] && [ "${#auth}" = 48 ] || die '随机口令生成失败。'
+    uci batch <<UCI
+set openclash.config.enable='0'
+set openclash.config.auto_update='0'
+set openclash.config.auto_restart='0'
+set openclash.config.core_version='linux-arm64'
+set openclash.config.dashboard_password='$secret'
+set openclash.gl_safe_auth=authentication
+set openclash.gl_safe_auth.enabled='1'
+set openclash.gl_safe_auth.username='Clash'
+set openclash.gl_safe_auth.password='$auth'
+commit openclash
+UCI
+    unset secret auth
+    chmod 600 /etc/config/openclash
+    opkg flag hold luci-app-openclash > "$JOURNAL/hold.log"
+    gzip -dc "$WORK/mihomo.gz" > /etc/openclash/core/.gl-safe-core.part
+    check_hash /etc/openclash/core/.gl-safe-core.part "$CORE_BINARY_SHA"
+    chmod 755 /etc/openclash/core/.gl-safe-core.part
+    mv /etc/openclash/core/.gl-safe-core.part /etc/openclash/core/clash_meta
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GOMEMLIMIT=24MiB timeout 20 /etc/openclash/core/clash_meta -v > "$JOURNAL/core-version.txt"
+    grep -q 'Mihomo Meta v1.19.34 linux arm64' "$JOURNAL/core-version.txt" || die '内核版本不匹配。'
+    # stdin bypasses config.Init; -t parses and exits without listeners or firewall application.
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GOMEMLIMIT=24MiB timeout 30 /etc/openclash/core/clash_meta -t -d "$WORK" -f - > "$JOURNAL/core-check.txt" 2>&1 <<'YAML'
+port: 0
+socks-port: 0
+mixed-port: 0
+redir-port: 0
+tproxy-port: 0
+mode: rule
+allow-lan: false
+external-controller: ""
+dns:
+  enable: false
+  nameserver: []
+  default-nameserver: [127.0.0.1]
+  fallback: []
+  fallback-filter:
+    geoip: false
+tun:
+  enable: false
+  auto-route: false
+  auto-redirect: false
+iptables:
+  enable: false
+ntp:
+  enable: false
+geo-auto-update: false
+profile:
+  store-selected: false
+  store-fake-ip: false
+rules:
+  - MATCH,DIRECT
+YAML
+    grep -q 'test is successful' "$JOURNAL/core-check.txt" || die '离线校验失败。'
+    inactive || die '检测到意外启用状态。'
+    [ "$(uci -q get openclash.config.enable)" = 0 ] || die '停用状态异常。'
+    [ ! -e /etc/uci-defaults/luci-openclash ] || die '初始化脚本未隔离。'
+    clear_luci_cache
+    originals_unchanged || die '原有文件或软件包发生意外变化。'
+    network_unchanged || die '网络状态发生变化；停止，不自动重置网络。'
+    package_paths | awk -F '|' '$1=="luci-app-openclash" {print $2}' > "$WORK/owned"
+    printf '%s\n' /etc/openclash/core/clash_meta /usr/share/openclash/gl-safe-disabled/luci-openclash.original >> "$WORK/owned"
+    : > "$JOURNAL/managed.sha256"
+    while IFS= read -r path; do
+        [ ! -f "$path" ] || sha256sum "$path" >> "$JOURNAL/managed.sha256"
+    done < "$WORK/owned"
+    printf 'installed-disabled\n' > "$JOURNAL/state"
+    printf '%s\n' "$JOURNAL" > "$BASE/latest"
+    SUCCESS=1
+    say '安装完成。代理关闭、无开机自启，未改原厂 DNS/防火墙/路由。请重新登录 LuCI。'
+    say '浏览器打开 http://路由器LAN地址:8080/cgi-bin/luci/ ，服务 → OpenClash。'
+    say '安装包已设为 hold；后续升级、正式启用及已运行后的卸载需另行检查兼容性。'
+}
+rollback_command() {
+    [ ! -L "$BASE" ] && [ -f "$BASE/latest" ] || die '没有本工具成功安装的记录。'
+    JOURNAL=$(cat "$BASE/latest")
+    case "$JOURNAL" in "$BASE"/run-*) ;; *) die '安装记录路径无效。';; esac
+    [ "$(readlink -f "$JOURNAL")" = "$JOURNAL" ] || die '安装记录路径异常。'
+    [ "$(cat "$JOURNAL/state")" = installed-disabled ] || die '记录不处于可回退状态。'
+    [ "$(installed_version luci-app-openclash)" = 0.48.002 ] || die '当前 OpenClash 版本已变化。'
+    inactive || die '插件已启用或已有启动项，不能使用离线回退。'
+    sha256sum -c "$JOURNAL/managed.sha256" > "$WORK/rollback-check.log" 2>&1 || die '插件文件已修改，拒绝自动删除。'
+    # Imported user configurations/providers are never removed by an offline rollback.
+    [ -z "$(find /etc/openclash/config /etc/openclash/proxy_provider /etc/openclash/history -type f)" ] || die '发现用户配置或运行记录；拒绝自动回退。'
+    originals_unchanged || die '原有系统文件/包已变化；请人工核对。'
+    network_unchanged || die '网络状态与安装前不同；拒绝自动回退。'
+    rollback_inactive || die '回退未完成，请查看本地日志。'
+    network_unchanged || die '网络状态与安装前不同；未自动重置网络。'
+}
+main() {
+    case "${1:-help}" in
+        help|--help|-h)
+            say "GL-MT3600BE 原厂 OpenClash 安装器 $VERSION"
+            say '用法：sh install.sh check | install | status | rollback'
+            say 'install 会备份并安装，但不会启用代理或开机自启。'
+            return ;;
+        check|install|status|rollback) ;;
+        *) die '未知命令，请使用 --help。';;
+    esac
+    mkdir "$LOCK" 2>/dev/null || die '另一个安装器正在运行，或上次异常退出留下锁；请先检查。'
+    LOCKED=1
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    WORK=$(mktemp -d /tmp/gl-openclash-check.XXXXXX)
+    check_device
+    case "$1" in
+        check) say '检查完成，仅检查了设备组合；实际安装还会检查残留、空间、依赖和文件冲突。';;
+        status)
+            say "OpenClash：$(installed_version luci-app-openclash)"
+            say "enable=$(uci -q get openclash.config.enable || true)"
+            find /etc/rc.d -name '*openclash'
+            say "内核进程：$(pidof clash clash_meta mihomo || true)" ;;
+        install) install_all ;;
+        rollback) rollback_command ;;
+    esac
+}
+if [ "${1:-}" != --library ]; then main "$@"; fi
