@@ -1,5 +1,7 @@
 # GL‑MT3600BE 原厂 OpenClash 安装器
 
+[![主分支检查](https://github.com/MUXIEREPU/gl-mt3600be-openclash/actions/workflows/check.yml/badge.svg?branch=main&event=push)](https://github.com/MUXIEREPU/gl-mt3600be-openclash/actions/workflows/check.yml?query=branch%3Amain)
+
 在 GL.iNet Beryl 7（GL‑MT3600BE）原厂固件上，用一条 SSH 命令完成 **检查 → 备份 → 安装必要依赖 → 安装 OpenClash → 安装 Mihomo → 离线校验**。
 
 **安装完成后代理保持关闭，不设置开机自启动，不导入任何个人订阅。** 不刷机，不替换原厂 LuCI、DNS 服务或厂商组件。项目不是 GL.iNet、OpenClash 或 Mihomo 官方项目。
@@ -129,6 +131,15 @@ shellcheck --severity=warning install.sh
 ```
 
 修改依赖或版本时必须重新下载并审核软件包脚本、路径和依赖关系，更新清单、生成脚本并重新测试。发布新的 tag，同时更新安装命令里的脚本摘要。不要用未经审核的 `latest` 自动追踪上游。
+
+## 贡献者
+
+| 贡献者 | 贡献内容 |
+| --- | --- |
+| [MUXIEREPU](https://github.com/MUXIEREPU) | 项目发起、需求与安装边界、实机环境及使用反馈、仓库维护 |
+| [Codex（OpenAI）](https://github.com/openai/codex) | AI 辅助开发：安装器实现、兼容性分析、中文文档、自动化测试与问题排查 |
+
+Codex 参与的提交使用 `Co-authored-by: Codex <noreply@openai.com>` 记录共同作者署名。欢迎通过 Issue 提供脱敏反馈，或通过 Pull Request 改进项目。
 
 ## 上游与许可
 
